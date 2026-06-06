@@ -129,9 +129,45 @@ export default function App() {
   return <Dashboard user={user} onLogout={()=>{ localStorage.clear(); setUser(null); }} />;
 }
 
+const STATES_LIST = ['Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar', 'Chhattisgarh', 'Delhi', 'Goa', 'Gujarat', 'Haryana', 'Himachal Pradesh', 'Jammu and Kashmir', 'Jharkhand', 'Karnataka', 'Kerala', 'Madhya Pradesh', 'Maharashtra', 'Manipur', 'Meghalaya', 'Mizoram', 'Nagaland', 'Odisha', 'Puducherry', 'Punjab', 'Sikkim', 'Tamil Nadu', 'Telangana', 'Tripura', 'Uttar Pradesh', 'Uttarakhand', 'West Bengal'];
+
+const STATE_SOILS = {
+  "Punjab": ["loam", "silt", "clay_loam", "sandy"],
+  "Haryana": ["loam", "silt", "clay_loam", "sandy"],
+  "Uttar Pradesh": ["loam", "silt", "clay_loam", "clay"],
+  "Bihar": ["loam", "silt", "clay_loam", "clay"],
+  "Delhi": ["loam", "silt", "sandy"],
+  "West Bengal": ["clay_loam", "clay", "loam", "silt", "sandy"],
+  "Assam": ["silt", "clay_loam", "loam", "clay"],
+  "Odisha": ["clay_loam", "loam", "sandy", "clay"],
+  "Maharashtra": ["clay", "clay_loam", "loam", "sandy"],
+  "Gujarat": ["clay", "clay_loam", "sandy", "loam"],
+  "Telangana": ["clay", "clay_loam", "loam", "sandy"],
+  "Madhya Pradesh": ["clay_loam", "clay", "loam", "silt"],
+  "Karnataka": ["clay_loam", "loam", "sandy", "clay", "peat"],
+  "Andhra Pradesh": ["clay_loam", "clay", "loam", "sandy"],
+  "Tamil Nadu": ["loam", "clay_loam", "sandy", "clay"],
+  "Chhattisgarh": ["loam", "clay_loam", "clay"],
+  "Jharkhand": ["loam", "sandy", "clay_loam"],
+  "Manipur": ["loam", "silt", "clay_loam", "peat"],
+  "Mizoram": ["loam", "silt", "clay_loam", "peat"],
+  "Nagaland": ["loam", "silt", "clay_loam", "peat"],
+  "Tripura": ["loam", "silt", "clay_loam"],
+  "Puducherry": ["loam", "sandy", "clay_loam"],
+  "Kerala": ["sandy", "loam", "silt", "peat"],
+  "Goa": ["sandy", "loam", "clay_loam"],
+  "Meghalaya": ["silt", "loam", "sandy", "peat"],
+  "Jammu and Kashmir": ["peat", "silt", "loam", "clay_loam", "chalky"],
+  "Himachal Pradesh": ["peat", "silt", "loam", "clay_loam", "chalky"],
+  "Uttarakhand": ["peat", "silt", "loam", "clay_loam", "chalky"],
+  "Sikkim": ["peat", "silt", "loam", "clay_loam"],
+  "Arunachal Pradesh": ["peat", "silt", "loam", "clay_loam"]
+};
+
 // ── Dashboard ─────────────────────────────────────────────────────────────────
 function Dashboard({ user, onLogout }) {
-  const [tab, setTab] = useState("market");
+  const [tab, setTab] = useState("predict");
+  const defaultState = STATES_LIST.find(s => user.location && user.location.includes(s)) || "Punjab";
 
   // — Marketplace —
   const [listings,     setListings]     = useState([]);
@@ -146,10 +182,8 @@ function Dashboard({ user, onLogout }) {
   // — ML Prediction —
   const [predForm, setPredForm] = useState({
     crop_type:"wheat", area_hectares:5, planting_date:"2025-01-01",
-    soil_type:"loam",  irrigation_type:"drip", rainfall_mm:550,
-    temperature_avg:22, temperature_min:14, temperature_max:32,
-    humidity_percent:65, solar_radiation:18, fertilizer_kg_per_ha:120,
-    pesticide_applications:2,
+    location:defaultState, soil_type: STATE_SOILS[defaultState] ? STATE_SOILS[defaultState][0] : "loam",
+    solar_radiation:18, fertilizer_kg_per_ha:120, pesticide_applications:2,
   });
   const [predResult,  setPredResult]  = useState(null);
   const [predLoading, setPredLoading] = useState(false);
@@ -230,7 +264,7 @@ function Dashboard({ user, onLogout }) {
         </div>
 
         <div style={{ display:"flex", gap:3 }}>
-          {[["market","🌐 Marketplace"],["predict","🔬 ML Pipeline"],["vision","👁️ Disease Scan"]].map(([k,lbl])=>(
+          {[["predict","🔬 ML Pipeline"],["vision","👁️ Disease Scan"]].map(([k,lbl])=>(
             <button key={k} onClick={()=>setTab(k)} style={{ padding:"8px 16px", cursor:"pointer", fontFamily:"'JetBrains Mono',monospace", fontSize:11, letterSpacing:".05em", borderRadius:8, border:"none", background:tab===k?"#1c2e1c":"transparent", color:tab===k?"#4ade80":"#5a7a5a" }}>{lbl}</button>
           ))}
         </div>
@@ -325,26 +359,35 @@ function Dashboard({ user, onLogout }) {
                 <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:20, fontStyle:"italic", marginBottom:18 }}>Crop Parameters</div>
                 <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
                   {[
-                    { k:"crop_type",             lbl:"Crop Type",              t:"sel", o:["wheat","rice","corn","soybean","tomato","potato","other"] },
+                    { k:"crop_type",             lbl:"Crop Type",              t:"sel", o:["wheat","rice","corn","potato","sugarcane"] },
                     { k:"area_hectares",          lbl:"Area (ha)",              t:"num", min:0.1, step:0.5 },
                     { k:"planting_date",          lbl:"Planting Date",          t:"date" },
-                    { k:"soil_type",              lbl:"Soil Type",              t:"sel", o:["loam","clay","sandy","silt","clay_loam"] },
-                    { k:"irrigation_type",        lbl:"Irrigation",             t:"sel", o:["none","drip","sprinkler","flood"] },
-                    { k:"rainfall_mm",            lbl:"Rainfall (mm)",          t:"num", min:0,   step:10 },
-                    { k:"temperature_avg",        lbl:"Avg Temp (°C)",          t:"num", min:-10, step:0.5 },
-                    { k:"humidity_percent",       lbl:"Humidity (%)",           t:"num", min:0,   max:100 },
+                    { k:"location",               lbl:"Location (State)",       t:"sel", o:STATES_LIST },
+                    { k:"soil_type",              lbl:"Soil Type",              t:"sel", o: STATE_SOILS[predForm.location] || ["loam"] },
                     { k:"fertilizer_kg_per_ha",   lbl:"Fertilizer (kg/ha)",     t:"num", min:0,   step:10 },
                     { k:"pesticide_applications", lbl:"Pesticide Apps",         t:"num", min:0,   step:1 },
                   ].map(f=>(
                     <div key={f.k}>
                       <label className="lbl">{f.lbl}</label>
                       {f.t==="sel"
-                        ? <select className="inp" value={predForm[f.k]} onChange={e=>setPredForm(p=>({...p,[f.k]:e.target.value}))}>
+                        ? <select className="inp" value={predForm[f.k]} onChange={e=>{
+                            const val = e.target.value;
+                            setPredForm(p => {
+                              const updated = { ...p, [f.k]: val };
+                              if (f.k === "location") {
+                                const allowed = STATE_SOILS[val] || ["loam"];
+                                if (!allowed.includes(p.soil_type)) {
+                                  updated.soil_type = allowed[0];
+                                }
+                              }
+                              return updated;
+                            });
+                          }}>
                             {f.o.map(o=><option key={o} value={o}>{o}</option>)}
                           </select>
-                        : <input className="inp" type={f.t} min={f.min} max={f.max} step={f.step}
+                        : <input className="inp" type={f.t==="num"?"number":f.t} min={f.min} max={f.max} step={f.step}
                             value={predForm[f.k]}
-                            onChange={e=>setPredForm(p=>({...p,[f.k]:f.t==="number"?parseFloat(e.target.value)||0:e.target.value}))} />
+                            onChange={e=>setPredForm(p=>({...p,[f.k]:f.t==="num"?parseFloat(e.target.value)||0:e.target.value}))} />
                       }
                     </div>
                   ))}
@@ -384,21 +427,34 @@ function Dashboard({ user, onLogout }) {
                         <Tag style={{ background:"#1a1509", color:"#fbbf24" }}>{predResult.model_version}</Tag>
                       </div>
                     </div>
-
-                    <div className="card" style={{ padding:22 }}>
-                      <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:18, fontStyle:"italic", marginBottom:14 }}>Feature Importance</div>
-                      {Object.entries(predResult.feature_importance).sort((a,b)=>b[1]-a[1]).map(([k,v])=>(
-                        <div key={k} style={{ marginBottom:9 }}>
-                          <div style={{ display:"flex", justifyContent:"space-between", marginBottom:3 }}>
-                            <span style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:10, color:"#8aad8a" }}>{k.replace(/_/g," ")}</span>
-                            <span style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:10, color:"#4ade80" }}>{(v*100).toFixed(0)}%</span>
+ 
+                    {predResult.weather && (
+                      <div className="card" style={{ padding:22 }}>
+                        <div style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:9, color:"#5a7a5a", letterSpacing:".08em", marginBottom:12 }}>AUTO-FETCHED REGIONAL WEATHER</div>
+                        <div style={{ display:"grid", gridTemplateColumns:"repeat(3,1fr)", gap:10 }}>
+                          <div style={{ background:"#0a110a", borderRadius:8, padding:"10px 14px", border:"1px solid #1c2e1c" }}>
+                            <div style={{ fontSize:16, marginBottom:4 }}>🌡️</div>
+                            <div style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:9, color:"#5a7a5a" }}>AVG TEMP</div>
+                            <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:18, fontWeight:600 }}>{predResult.weather.temperature_avg}°C</div>
+                            <div style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:8, color:"#8aad8a", marginTop:2 }}>{predResult.weather.temperature_min}° / {predResult.weather.temperature_max}°</div>
                           </div>
-                          <div style={{ height:5, background:"#1c2e1c", borderRadius:3, overflow:"hidden" }}>
-                            <div style={{ height:"100%", width:`${Math.min(100,v/0.28*100)}%`, background:"linear-gradient(90deg,#4ade80,#86efac)", borderRadius:3, transition:"width .8s ease" }} />
+                          <div style={{ background:"#0a110a", borderRadius:8, padding:"10px 14px", border:"1px solid #1c2e1c" }}>
+                            <div style={{ fontSize:16, marginBottom:4 }}>💧</div>
+                            <div style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:9, color:"#5a7a5a" }}>HUMIDITY</div>
+                            <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:18, fontWeight:600 }}>{predResult.weather.humidity_percent.toFixed(0)}%</div>
+                            <div style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:8, color:"#8aad8a", marginTop:2 }}>Relative Avg</div>
+                          </div>
+                          <div style={{ background:"#0a110a", borderRadius:8, padding:"10px 14px", border:"1px solid #1c2e1c" }}>
+                            <div style={{ fontSize:16, marginBottom:4 }}>🌧️</div>
+                            <div style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:9, color:"#5a7a5a" }}>RAINFALL</div>
+                            <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:18, fontWeight:600 }}>{predResult.weather.rainfall_mm} mm</div>
+                            <div style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:8, color:"#8aad8a", marginTop:2 }}>Total Seasonal</div>
                           </div>
                         </div>
-                      ))}
-                    </div>
+                      </div>
+                    )}
+
+
 
                     <div className="card" style={{ padding:22 }}>
                       <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:18, fontStyle:"italic", marginBottom:12 }}>Recommendations</div>

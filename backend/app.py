@@ -9,6 +9,9 @@ import os
 import secrets
 import sqlite3
 import sys
+import urllib.request
+import urllib.parse
+from datetime import datetime, timedelta
 from functools import wraps
 
 from flask import Flask, g, jsonify, request
@@ -541,6 +544,78 @@ def dashboard():
 # ML Yield Prediction
 # ---------------------------------------------------------------------------
 
+def geocode_location(location_str: str):
+    """Resolve location string to latitude, longitude using Nominatim API."""
+    try:
+        url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode({
+            "q": location_str,
+            "format": "json",
+            "limit": 1
+        })
+        # Set user agent to satisfy OpenStreetMap policy
+        req = urllib.request.Request(url, headers={"User-Agent": "PlantGuard-Agriculture-Assistant/1.0"})
+        with urllib.request.urlopen(req, timeout=5) as response:
+            data = json.loads(response.read().decode())
+            if isinstance(data, list):
+                if len(data) == 0:
+                    return "not_found"
+                lat = float(data[0]["lat"])
+                lon = float(data[0]["lon"])
+                return lat, lon
+    except Exception as e:
+        app.logger.warning("Geocoding failed for %s: %s", location_str, e)
+        return "api_error"
+    return "not_found"
+
+def fetch_weather_data(lat: float, lon: float, planting_date_str: str):
+    """Fetch 90-day seasonal weather parameters from Open-Meteo API."""
+    try:
+        planting_date = datetime.strptime(planting_date_str, "%Y-%m-%d")
+        end_date = planting_date + timedelta(days=90)
+        
+        now = datetime.now()
+        if end_date > now:
+            # Shift back to same period in previous year
+            planting_date = planting_date.replace(year=planting_date.year - 1)
+            if planting_date + timedelta(days=90) > now:
+                planting_date = planting_date.replace(year=now.year - 1)
+            end_date = planting_date + timedelta(days=90)
+            
+        start_str = planting_date.strftime("%Y-%m-%d")
+        end_str = end_date.strftime("%Y-%m-%d")
+        
+        url = "https://archive-api.open-meteo.com/v1/archive?" + urllib.parse.urlencode({
+            "latitude": lat,
+            "longitude": lon,
+            "start_date": start_str,
+            "end_date": end_str,
+            "daily": "temperature_2m_mean,temperature_2m_min,temperature_2m_max,rain_sum,relative_humidity_2m_mean",
+            "timezone": "auto"
+        })
+        
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=8) as response:
+            data = json.loads(response.read().decode())
+            daily = data.get("daily", {})
+            
+            temp_means = [t for t in daily.get("temperature_2m_mean", []) if t is not None]
+            temp_mins = [t for t in daily.get("temperature_2m_min", []) if t is not None]
+            temp_maxs = [t for t in daily.get("temperature_2m_max", []) if t is not None]
+            rain_sums = [r for r in daily.get("rain_sum", []) if r is not None]
+            humidity_means = [h for h in daily.get("relative_humidity_2m_mean", []) if h is not None]
+            
+            if temp_means and temp_mins and temp_maxs and humidity_means:
+                return {
+                    "temperature_avg": float(sum(temp_means) / len(temp_means)),
+                    "temperature_min": float(sum(temp_mins) / len(temp_mins)),
+                    "temperature_max": float(sum(temp_maxs) / len(temp_maxs)),
+                    "rainfall_mm": float(sum(rain_sums)),
+                    "humidity_percent": float(sum(humidity_means) / len(humidity_means))
+                }
+    except Exception as e:
+        app.logger.warning("Weather fetch failed for lat=%s, lon=%s: %s", lat, lon, e)
+    return None
+
 predictor = YieldPredictor()
 
 
@@ -548,19 +623,210 @@ predictor = YieldPredictor()
 @require_auth
 def predict_yield():
     data = request.get_json(silent=True) or {}
+    
+    # Retrieve user location or request location
+    location = data.get("location") or g.user.get("location") or "Punjab"
+    
+    state_mapping = {
+        "andhra pradesh": "Andhra Pradesh",
+        "arunachal pradesh": "Arunachal Pradesh",
+        "assam": "Assam",
+        "bihar": "Bihar",
+        "chhattisgarh": "Chhattisgarh",
+        "delhi": "Delhi",
+        "goa": "Goa",
+        "gujarat": "Gujarat",
+        "haryana": "Haryana",
+        "himachal pradesh": "Himachal Pradesh",
+        "jammu and kashmir": "Jammu and Kashmir",
+        "jharkhand": "Jharkhand",
+        "karnataka": "Karnataka",
+        "kerala": "Kerala",
+        "madhya pradesh": "Madhya Pradesh",
+        "maharashtra": "Maharashtra",
+        "manipur": "Manipur",
+        "meghalaya": "Meghalaya",
+        "mizoram": "Mizoram",
+        "nagaland": "Nagaland",
+        "odisha": "Odisha",
+        "puducherry": "Puducherry",
+        "punjab": "Punjab",
+        "sikkim": "Sikkim",
+        "tamil nadu": "Tamil Nadu",
+        "telangana": "Telangana",
+        "tripura": "Tripura",
+        "uttar pradesh": "Uttar Pradesh",
+        "uttarakhand": "Uttarakhand",
+        "west bengal": "West Bengal"
+    }
+
+    matched_state = None
+    location_lower = location.lower().strip()
+    for state_key, state_name in state_mapping.items():
+        if state_key in location_lower:
+            matched_state = state_name
+            break
+
+    if not matched_state:
+        return jsonify({
+            "error": f"Unsupported location: '{location}'. Please select a valid state from the supported list."
+        }), 400
+
+    location = matched_state
+    planting_date = data.get("planting_date", "2025-01-01")
+    
+    # Sowing season / month validation based on crop type
+    try:
+        dt = datetime.strptime(planting_date, "%Y-%m-%d")
+        month = dt.month
+    except ValueError:
+        return jsonify({"error": "Invalid planting date format. Please use YYYY-MM-DD format."}), 400
+
+    crop_type = data.get("crop_type")
+    if not crop_type:
+        return jsonify({"error": "Missing required field: crop_type"}), 400
+        
+    crop_type_clean = crop_type.lower().strip()
+    ALLOWED_CROPS = {"wheat", "rice", "corn", "potato", "sugarcane"}
+    if crop_type_clean not in ALLOWED_CROPS:
+        return jsonify({
+            "error": f"Unsupported crop type: '{crop_type}'. Predictions are only supported for: {', '.join(sorted(list(ALLOWED_CROPS)))}."
+        }), 400
+    
+    crop_sowing_windows = {
+        "wheat": {
+            "months": [10, 11, 12, 1],  # Oct to Jan
+            "season": "Rabi (winter)",
+            "standard_months": "October to January"
+        },
+        "potato": {
+            "months": [10, 11, 12, 1],  # Oct to Jan
+            "season": "Rabi (winter)",
+            "standard_months": "October to January"
+        },
+        "sugarcane": {
+            "months": [10, 11, 12, 1, 2, 3, 4],  # Oct to Apr
+            "season": "perennial / long-duration",
+            "standard_months": "October to April"
+        },
+        "rice": {
+            "months": [6, 7, 8, 9, 11, 12],  # Jun-Sep (Kharif) and Nov-Dec (Winter)
+            "season": "Kharif (monsoon) or Winter",
+            "standard_months": "June to September, or November to December"
+        },
+        "corn": {
+            "months": [5, 6, 7, 8, 10, 11],  # May-Aug (Kharif) and Oct-Nov (Rabi)
+            "season": "Kharif (monsoon) or Rabi (winter)",
+            "standard_months": "May to August, or October to November"
+        }
+    }
+
+    if crop_type_clean in crop_sowing_windows:
+        window = crop_sowing_windows[crop_type_clean]
+        if month not in window["months"]:
+            return jsonify({
+                "error": f"Invalid planting date for {crop_type.capitalize()}: Sowing in {dt.strftime('%B')} is atypical. {crop_type.capitalize()} is a {window['season']} crop and is typically sown between {window['standard_months']}."
+            }), 400
+
+    # Automatic weather lookup
+    weather = None
+    coords = geocode_location(location)
+    
+    # Handle geocoding validation
+    if coords == "not_found":
+        return jsonify({"error": f"Invalid location: '{location}' could not be resolved. Please enter a valid state, city, or district name."}), 400
+        
+    if isinstance(coords, tuple):
+        lat, lon = coords
+        weather = fetch_weather_data(lat, lon, planting_date)
+        
+    if weather:
+        print(f"  [API] Weather auto-fetched for {location}: {weather}")
+        rainfall = weather["rainfall_mm"]
+        temp_avg = weather["temperature_avg"]
+        temp_min = weather["temperature_min"]
+        temp_max = weather["temperature_max"]
+        humidity = weather["humidity_percent"]
+    else:
+        # Fallback values if offline/failed but location is valid/lookup failed due to network
+        print(f"  [API] Weather fetch failed for {location}; using default seasonal fallback")
+        rainfall = 600.0
+        temp_avg = 22.0
+        temp_min = 15.0
+        temp_max = 30.0
+        humidity = 65.0
+
+    # Determine irrigation type automatically based on crop-specific water requirements
+    CROP_WATER_REQ = {
+        "rice": (1200.0, "flood"),
+        "wheat": (500.0, "sprinkler"),
+        "corn": (600.0, "sprinkler"),
+        "potato": (550.0, "drip"),
+        "sugarcane": (1800.0, "drip")
+    }
+    req_water, irr_method = CROP_WATER_REQ.get(crop_type_clean, (500.0, "sprinkler"))
+    if rainfall >= req_water:
+        computed_irrigation_type = "none"
+    else:
+        computed_irrigation_type = irr_method
+
+    # Map of states to lists of valid soil types
+    STATE_SOIL_OPTIONS = {
+        "Punjab": ["loam", "silt", "clay_loam", "sandy"],
+        "Haryana": ["loam", "silt", "clay_loam", "sandy"],
+        "Uttar Pradesh": ["loam", "silt", "clay_loam", "clay"],
+        "Bihar": ["loam", "silt", "clay_loam", "clay"],
+        "Delhi": ["loam", "silt", "sandy"],
+        "West Bengal": ["clay_loam", "clay", "loam", "silt", "sandy"],
+        "Assam": ["silt", "clay_loam", "loam", "clay"],
+        "Odisha": ["clay_loam", "loam", "sandy", "clay"],
+        "Maharashtra": ["clay", "clay_loam", "loam", "sandy"],
+        "Gujarat": ["clay", "clay_loam", "sandy", "loam"],
+        "Telangana": ["clay", "clay_loam", "loam", "sandy"],
+        "Madhya Pradesh": ["clay_loam", "clay", "loam", "silt"],
+        "Karnataka": ["clay_loam", "loam", "sandy", "clay", "peat"],
+        "Andhra Pradesh": ["clay_loam", "clay", "loam", "sandy"],
+        "Tamil Nadu": ["loam", "clay_loam", "sandy", "clay"],
+        "Chhattisgarh": ["loam", "clay_loam", "clay"],
+        "Jharkhand": ["loam", "sandy", "clay_loam"],
+        "Manipur": ["loam", "silt", "clay_loam", "peat"],
+        "Mizoram": ["loam", "silt", "clay_loam", "peat"],
+        "Nagaland": ["loam", "silt", "clay_loam", "peat"],
+        "Tripura": ["loam", "silt", "clay_loam"],
+        "Puducherry": ["loam", "sandy", "clay_loam"],
+        "Kerala": ["sandy", "loam", "silt", "peat"],
+        "Goa": ["sandy", "loam", "clay_loam"],
+        "Meghalaya": ["silt", "loam", "sandy", "peat"],
+        "Jammu and Kashmir": ["peat", "silt", "loam", "clay_loam", "chalky"],
+        "Himachal Pradesh": ["peat", "silt", "loam", "clay_loam", "chalky"],
+        "Uttarakhand": ["peat", "silt", "loam", "clay_loam", "chalky"],
+        "Sikkim": ["peat", "silt", "loam", "clay_loam"],
+        "Arunachal Pradesh": ["peat", "silt", "loam", "clay_loam"]
+    }
+
+    # Extract soil type from request
+    soil_type = data.get("soil_type", "loam").lower().strip()
+    
+    # Validate soil type is possible for the given state
+    valid_soils = STATE_SOIL_OPTIONS.get(location, ["loam"])
+    if soil_type not in valid_soils:
+        return jsonify({
+            "error": f"Invalid soil type '{soil_type}' for state '{location}'. Expected one of: {', '.join(valid_soils)}."
+        }), 400
+
     try:
         cf = CropFeatures(
             crop_type=data["crop_type"],
             area_hectares=float(data["area_hectares"]),
-            planting_date=data["planting_date"],
-            soil_type=data.get("soil_type", "loam"),
-            irrigation_type=data.get("irrigation_type", "none"),
-            rainfall_mm=float(data.get("rainfall_mm", 600)),
-            temperature_avg=float(data.get("temperature_avg", 22)),
-            temperature_min=float(data.get("temperature_min", 15)),
-            temperature_max=float(data.get("temperature_max", 30)),
-            humidity_percent=float(data.get("humidity_percent", 65)),
-            solar_radiation=float(data.get("solar_radiation", 18)),
+            planting_date=planting_date,
+            soil_type=soil_type,
+            irrigation_type=computed_irrigation_type,
+            rainfall_mm=rainfall,
+            temperature_avg=temp_avg,
+            temperature_min=temp_min,
+            temperature_max=temp_max,
+            humidity_percent=humidity,
+            solar_radiation=float(data.get("solar_radiation", 18.0)),
             fertilizer_kg_per_ha=float(data.get("fertilizer_kg_per_ha", 0)),
             pesticide_applications=int(data.get("pesticide_applications", 0)),
             historical_yield_avg=data.get("historical_yield_avg"),
@@ -602,6 +868,13 @@ def predict_yield():
             "feature_importance": result.feature_importance,
             "recommendations": result.recommendations,
             "model_version": result.model_version,
+            "weather": {
+                "temperature_avg": round(temp_avg, 1),
+                "temperature_min": round(temp_min, 1),
+                "temperature_max": round(temp_max, 1),
+                "rainfall_mm": round(rainfall, 1),
+                "humidity_percent": round(humidity, 1)
+            }
         }
     )
 
@@ -648,6 +921,8 @@ def scan_disease():
         db.commit()
         return jsonify(result)
 
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -686,3 +961,8 @@ if __name__ == "__main__":
     print("             -> sarah_buyer   / demo123  (buyer)")
     print("------------------------------------")
     app.run(debug=True, port=5000)
+    
+
+@app.route('/')
+def home():
+    return "Welcome to Smart Agriculture Assistant 🌱"

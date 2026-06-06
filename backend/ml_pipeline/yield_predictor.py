@@ -1,6 +1,6 @@
 """
 PlantGuard - ML Pipeline
-Crop Yield Prediction using TensorFlow + Pandas
+Crop Yield Prediction using Random Forest & XGBoost (calibrated, tuned ensemble)
 """
 
 import logging
@@ -10,6 +10,16 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+import joblib
+
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split, GridSearchCV
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+
+try:
+    import xgboost as xgb
+except ImportError:
+    xgb = None
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +55,7 @@ class PredictionResult:
     upper_bound: float
     feature_importance: Dict[str, float]
     recommendations: List[str]
-    model_version: str = "v2.1-heuristic"
+    model_version: str = "v3.0-ensemble"
 
 
 # ---------------------------------------------------------------------------
@@ -149,52 +159,14 @@ def engineer_features(features: CropFeatures) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# TensorFlow Model Definition
-# ---------------------------------------------------------------------------
-
-
-def build_yield_model(input_dim: int = 28):
-    """Residual deep regression model for crop yield prediction."""
-    try:
-        from tensorflow import keras
-
-        inputs = keras.Input(shape=(input_dim,), name="crop_features")
-
-        x = keras.layers.Dense(256, activation="relu")(inputs)
-        x = keras.layers.BatchNormalization()(x)
-        x = keras.layers.Dropout(0.3)(x)
-
-        h = keras.layers.Dense(128, activation="relu")(x)
-        h = keras.layers.BatchNormalization()(h)
-        h = keras.layers.Dropout(0.2)(h)
-        skip = keras.layers.Dense(128)(x)
-        x = keras.layers.Add()([h, skip])
-        x = keras.layers.Activation("relu")(x)
-
-        x = keras.layers.Dense(64, activation="relu")(x)
-        x = keras.layers.Dropout(0.2)(x)
-
-        mean_out = keras.layers.Dense(1, name="yield_mean")(x)
-        logvar = keras.layers.Dense(1, name="yield_log_var")(x)
-
-        model = keras.Model(inputs=inputs, outputs=[mean_out, logvar])
-        model.compile(optimizer=keras.optimizers.Adam(1e-3), loss="mse")
-        return model
-
-    except ImportError:
-        logger.warning("TensorFlow not installed - heuristic model will be used.")
-        return None
-
-
-# ---------------------------------------------------------------------------
 # Inference Engine
 # ---------------------------------------------------------------------------
 
 
 class YieldPredictor:
     """
-    Wraps TF model + Pandas pipeline.
-    Falls back to calibrated heuristic when TF weights are not available.
+    Wraps Random Forest & XGBoost models + Pandas pipeline.
+    Falls back to calibrated heuristic when trained weights are not available.
     """
 
     BASELINE_YIELDS = {
@@ -210,27 +182,64 @@ class YieldPredictor:
         "other": 3.0,
     }
 
-    def __init__(self, model_path: Optional[str] = None):
-        self.model = None
-        self.model_version = "v2.1-heuristic"
+    def __init__(self, model_dir: Optional[str] = None):
+        self.models_cache = {}
+        if model_dir is None:
+            current_dir = os.path.dirname(os.path.abspath(__file__))
+            self.model_dir = os.path.join(current_dir, "..", "models")
+        else:
+            self.model_dir = model_dir
 
-        if model_path and os.path.exists(model_path):
+    def _get_models(self, crop_type: str) -> Tuple[Optional[RandomForestRegressor], Optional[object], str]:
+        crop_type = crop_type.lower().strip()
+        if crop_type in self.models_cache:
+            return self.models_cache[crop_type]
+
+        rf_model = None
+        xgb_model = None
+        rf_path = os.path.join(self.model_dir, f"rf_{crop_type}.pkl")
+        xgb_path = os.path.join(self.model_dir, f"xgb_{crop_type}.json")
+
+        if os.path.exists(rf_path):
             try:
-                import tensorflow as tf
-
-                self.model = tf.keras.models.load_model(model_path)
-                self.model_version = "v2.1-tf"
-                logger.info("TF model loaded from %s", model_path)
+                rf_model = joblib.load(rf_path)
+                logger.info("[%s] Random Forest model loaded from %s", crop_type, rf_path)
             except Exception as e:
-                logger.warning("Could not load TF model (%s) - using heuristic", e)
+                logger.warning("Could not load RF model from %s: %s", rf_path, e)
+
+        if os.path.exists(xgb_path):
+            try:
+                if xgb is not None:
+                    xgb_model = xgb.XGBRegressor()
+                    xgb_model.load_model(xgb_path)
+                    logger.info("[%s] XGBoost model loaded from %s", crop_type, xgb_path)
+                else:
+                    logger.warning("XGBoost is not installed but model file exists.")
+            except Exception as e:
+                logger.warning("Could not load XGBoost model from %s: %s", xgb_path, e)
+
+        if rf_model is not None and xgb_model is not None:
+            version = "v3.0-ensemble"
+        elif rf_model is not None:
+            version = "v3.0-rf"
+        elif xgb_model is not None:
+            version = "v3.0-xgb"
+        else:
+            version = "v2.1-heuristic"
+
+        self.models_cache[crop_type] = (rf_model, xgb_model, version)
+        return rf_model, xgb_model, version
 
     def predict(self, features: CropFeatures) -> PredictionResult:
         df = engineer_features(features)
-        if self.model is not None:
-            return self._tf_predict(df, features)
+        crop_type = features.crop_type.lower().strip()
+        rf_model, xgb_model, version = self._get_models(crop_type)
+
+        if rf_model is not None or xgb_model is not None:
+            return self._ml_predict(df, features, rf_model, xgb_model, version)
         return self._heuristic_predict(features)
 
-    def _tf_predict(self, df: pd.DataFrame, features: CropFeatures) -> PredictionResult:
+    def _ml_predict(self, df: pd.DataFrame, features: CropFeatures, rf_model, xgb_model, version) -> PredictionResult:
         norm_cols = [c for c in df.columns if c.endswith("_norm")]
         cat_cols = [
             "crop_type_enc",
@@ -242,18 +251,102 @@ class YieldPredictor:
             "pesticide_apps",
         ]
         x_input = df[norm_cols + cat_cols].values.astype("float32")
-        mean_pred, log_var = self.model.predict(x_input, verbose=0)
-        yield_mean = float(mean_pred[0][0]) * features.area_hectares
-        std = float(np.exp(0.5 * log_var[0][0]))
+
+        rf_pred = None
+        xgb_pred = None
+
+        if rf_model is not None:
+            rf_pred = float(rf_model.predict(x_input)[0])
+        if xgb_model is not None:
+            xgb_pred = float(xgb_model.predict(x_input)[0])
+
+        # Standard deviation of yield per hectare
+        std_per_ha = 0.0
+        rf_std = 0.0
+        if rf_model is not None:
+            try:
+                rf_tree_preds = np.array([tree.predict(x_input)[0] for tree in rf_model.estimators_])
+                rf_std = float(np.std(rf_tree_preds)) / np.sqrt(len(rf_model.estimators_))
+            except Exception:
+                rf_std = 0.1 * rf_pred if rf_pred else 0.0
+
+            if xgb_pred is not None:
+                yield_mean_per_ha = (rf_pred + xgb_pred) / 2.0
+                std_per_ha = max(rf_std, abs(rf_pred - xgb_pred) / 2.0, 0.05 * yield_mean_per_ha)
+            else:
+                yield_mean_per_ha = rf_pred
+                std_per_ha = max(rf_std, 0.05 * yield_mean_per_ha)
+        else:
+            yield_mean_per_ha = xgb_pred
+            std_per_ha = 0.1 * yield_mean_per_ha
+
+        # Scale by area to get absolute values
+        yield_mean = yield_mean_per_ha * features.area_hectares
+        std = std_per_ha * features.area_hectares
+
         confidence = float(np.clip(1.0 - std / (yield_mean + 1e-6), 0.5, 0.99))
+
+        # Map importances to frontend-expected keys:
+        # rainfall, temperature, irrigation, fertilizer, soil_quality, historical_data
+        feature_names = norm_cols + cat_cols
+        rf_importances = None
+        xgb_importances = None
+
+        if rf_model is not None:
+            rf_importances = rf_model.feature_importances_
+        if xgb_model is not None:
+            xgb_importances = xgb_model.feature_importances_
+
+        if rf_importances is not None and xgb_importances is not None:
+            importances = (rf_importances + xgb_importances) / 2.0
+        elif rf_importances is not None:
+            importances = rf_importances
+        else:
+            importances = xgb_importances
+
+        importance_map = {name: float(val) for name, val in zip(feature_names, importances)}
+
+        # Aggregate engineered features back into the 6 categories that the app frontend expects
+        rainfall_imp = importance_map.get("rainfall_mm_norm", 0.0) + importance_map.get("aridity_index_norm", 0.0)
+        temp_imp = importance_map.get("temp_avg_norm", 0.0) + importance_map.get("temp_range_norm", 0.0) + importance_map.get("gdd_norm", 0.0)
+        irr_imp = importance_map.get("irrigation_enc", 0.0)
+        fert_imp = importance_map.get("fertilizer_kg_ha_norm", 0.0)
+        soil_imp = importance_map.get("soil_type_enc", 0.0)
+        hist_imp = importance_map.get("hist_yield_norm", 0.0) + importance_map.get("has_history", 0.0)
+
+        # Distribute remaining feature importances to categories for complete representation
+        area_imp = importance_map.get("area_hectares_norm", 0.0)
+        crop_imp = importance_map.get("crop_type_enc", 0.0)
+        date_imp = importance_map.get("planting_month", 0.0) + importance_map.get("planting_doy", 0.0)
+        pest_imp = importance_map.get("pesticide_apps", 0.0)
+        solar_imp = importance_map.get("solar_radiation_norm", 0.0)
+        humidity_imp = importance_map.get("humidity_pct_norm", 0.0)
+
+        rainfall_imp += 0.5 * humidity_imp
+        temp_imp += solar_imp + 0.5 * humidity_imp
+        soil_imp += 0.5 * area_imp
+        hist_imp += 0.5 * area_imp
+        fert_imp += pest_imp
+        irr_imp += date_imp + crop_imp
+
+        total_imp = rainfall_imp + temp_imp + irr_imp + fert_imp + soil_imp + hist_imp + 1e-6
+        importance_dict = {
+            "rainfall": round(rainfall_imp / total_imp, 3),
+            "temperature": round(temp_imp / total_imp, 3),
+            "irrigation": round(irr_imp / total_imp, 3),
+            "fertilizer": round(fert_imp / total_imp, 3),
+            "soil_quality": round(soil_imp / total_imp, 3),
+            "historical_data": round(hist_imp / total_imp, 3),
+        }
+
         return PredictionResult(
             predicted_yield_tons=max(0.1, round(yield_mean, 2)),
             confidence_score=round(confidence, 3),
             lower_bound=round(max(0, yield_mean - 1.96 * std), 2),
             upper_bound=round(yield_mean + 1.96 * std, 2),
-            feature_importance=self._dummy_importance(),
+            feature_importance=importance_dict,
             recommendations=self._recommendations(features, yield_mean),
-            model_version=self.model_version,
+            model_version=version,
         )
 
     def _heuristic_predict(self, features: CropFeatures) -> PredictionResult:
@@ -275,6 +368,8 @@ class YieldPredictor:
             "silt": 1.05,
             "clay": 0.95,
             "sandy": 0.85,
+            "peat": 0.8,
+            "chalky": 0.85,
         }.get(features.soil_type, 1.0)
 
         total = base * rain_f * temp_f * irrig_f * fert_f * soil_f * features.area_hectares
@@ -290,12 +385,16 @@ class YieldPredictor:
             "historical_data": round(0.1 if has_hist else 0, 3),
         }
 
+        # Normalize heuristic importance values to sum to 1.0 for UI consistency
+        tot = sum(importance.values()) + 1e-6
+        normalized_importance = {k: round(v / tot, 3) for k, v in importance.items()}
+
         return PredictionResult(
             predicted_yield_tons=round(max(0.1, total), 2),
             confidence_score=round(0.78 + (0.12 if has_hist else 0), 3),
             lower_bound=round(max(0, total - 1.96 * std), 2),
             upper_bound=round(total + 1.96 * std, 2),
-            feature_importance=importance,
+            feature_importance=normalized_importance,
             recommendations=self._recommendations(features, total),
             model_version=self.model_version,
         )
@@ -309,29 +408,42 @@ class YieldPredictor:
             "soil_quality",
             "historical_data",
         ]
-        return {k: round(abs(float(np.random.normal(0.1, 0.05))), 3) for k in keys}
+        importances = {k: round(abs(float(np.random.normal(0.1, 0.05))), 3) for k in keys}
+        tot = sum(importances.values()) + 1e-6
+        return {k: round(v / tot, 3) for k, v in importances.items()}
 
     def _recommendations(self, f: CropFeatures, predicted_yield: float) -> List[str]:
         recs = []
-        if f.rainfall_mm < 400:
-            recs.append("Low rainfall - consider supplemental irrigation.")
+        
+        # Crop water requirements mapping: (water_required_mm, irrigation_method)
+        CROP_WATER_REQ = {
+            "rice": (1200.0, "flood"),
+            "wheat": (500.0, "sprinkler"),
+            "corn": (600.0, "sprinkler"),
+            "potato": (550.0, "drip"),
+            "sugarcane": (1800.0, "drip")
+        }
+        
+        crop_clean = f.crop_type.lower().strip()
+        req_water, irr_method = CROP_WATER_REQ.get(crop_clean, (500.0, "sprinkler"))
+        
+        if f.rainfall_mm >= req_water:
+            recs.append(f"Rainfall of {f.rainfall_mm:.1f} mm is sufficient for {f.crop_type.capitalize()}. No additional irrigation is required.")
         else:
-            recs.append("Rainfall levels are adequate for this crop.")
+            deficit = req_water - f.rainfall_mm
+            recs.append(f"Rainfall of {f.rainfall_mm:.1f} mm is insufficient (requires {req_water:.1f} mm). Apply {deficit:.1f} mm of supplementary water via {irr_method} irrigation.")
+            
         if f.fertilizer_kg_per_ha < 80:
             recs.append("Fertilizer below optimal - increase nitrogen by 20%.")
         else:
             recs.append("Fertilizer application is on target.")
-        if f.irrigation_type == "none" and f.crop_type in (
-            "rice",
-            "sugarcane",
-        ):
-            recs.append("Drip or flood irrigation strongly recommended " "for this crop type.")
+            
         if f.temperature_avg > 35:
             recs.append("High temperature risk - consider heat-tolerant variety.")
         if f.soil_type == "sandy":
-            recs.append("Sandy soil - add organic matter and increase " "irrigation frequency.")
+            recs.append("Sandy soil - add organic matter and increase irrigation frequency.")
         if predicted_yield > 0:
-            recs.append("Expected harvest window: 85-95 days " "based on current GDD trajectory.")
+            recs.append("Expected harvest window: 85-95 days based on current GDD trajectory.")
         return recs
 
 
@@ -342,82 +454,148 @@ class YieldPredictor:
 
 def load_and_prepare_dataset(
     csv_path: str,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Load CSV, engineer features via Pandas, return numpy arrays."""
+) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+    """Load CSV, engineer features via Pandas, return dict of crop_type -> (X, y)"""
     df = pd.read_csv(csv_path)
-    df = df.dropna(subset=["actual_yield_tons"])
+    df = df.dropna(subset=["actual_yield_tons", "area_hectares"])
     df["actual_yield_tons"] = pd.to_numeric(df["actual_yield_tons"], errors="coerce")
-    df = df[df["actual_yield_tons"] > 0]
+    df["area_hectares"] = pd.to_numeric(df["area_hectares"], errors="coerce")
+    df = df[(df["actual_yield_tons"] > 0) & (df["area_hectares"] > 0)]
 
-    rows = []
-    for _, row in df.iterrows():
-        cf = CropFeatures(
-            crop_type=row["crop_type"],
-            area_hectares=row["area_hectares"],
-            planting_date=str(row["planting_date"]),
-            soil_type=row.get("soil_type", "loam"),
-            irrigation_type=row.get("irrigation_type", "none"),
-            rainfall_mm=row["rainfall_mm"],
-            temperature_avg=row["temp_avg"],
-            temperature_min=row["temp_min"],
-            temperature_max=row["temp_max"],
-            humidity_percent=row["humidity_pct"],
-            solar_radiation=row.get("solar_radiation", 18),
-            fertilizer_kg_per_ha=row.get("fertilizer_kg_ha", 0),
-            pesticide_applications=int(row.get("pesticide_apps", 0)),
-        )
-        feat_df = engineer_features(cf)
-        norm_cols = [c for c in feat_df.columns if c.endswith("_norm")]
-        cat_cols = [
-            "crop_type_enc",
-            "soil_type_enc",
-            "irrigation_enc",
-            "planting_month",
-            "planting_doy",
-            "has_history",
-            "pesticide_apps",
-        ]
-        rows.append(feat_df[norm_cols + cat_cols].values[0])
+    crop_data = {}
+    for crop in df["crop_type"].unique():
+        crop_df = df[df["crop_type"] == crop]
+        rows = []
+        for _, row in crop_df.iterrows():
+            cf = CropFeatures(
+                crop_type=row["crop_type"],
+                area_hectares=row["area_hectares"],
+                planting_date=str(row["planting_date"]),
+                soil_type=row.get("soil_type", "loam"),
+                irrigation_type=row.get("irrigation_type", "none"),
+                rainfall_mm=row["rainfall_mm"],
+                temperature_avg=row["temp_avg"],
+                temperature_min=row["temp_min"],
+                temperature_max=row["temp_max"],
+                humidity_percent=row["humidity_pct"],
+                solar_radiation=row.get("solar_radiation", 18),
+                fertilizer_kg_per_ha=row.get("fertilizer_kg_ha", 0),
+                pesticide_applications=int(row.get("pesticide_apps", 0)),
+            )
+            feat_df = engineer_features(cf)
+            norm_cols = [c for c in feat_df.columns if c.endswith("_norm")]
+            cat_cols = [
+                "crop_type_enc",
+                "soil_type_enc",
+                "irrigation_enc",
+                "planting_month",
+                "planting_doy",
+                "has_history",
+                "pesticide_apps",
+            ]
+            rows.append(feat_df[norm_cols + cat_cols].values[0])
 
-    x_out = np.array(rows, dtype="float32")
-    y_out = df["actual_yield_tons"].values.astype("float32")
-    logger.info("Dataset prepared: X=%s, y=%s", x_out.shape, y_out.shape)
-    return x_out, y_out
+        x_out = np.array(rows, dtype="float32")
+        y_out = (crop_df["actual_yield_tons"] / crop_df["area_hectares"]).values.astype("float32")
+        crop_data[crop] = (x_out, y_out)
+        logger.info("Crop '%s' prepared: X=%s, y=%s (yield per hectare)", crop, x_out.shape, y_out.shape)
+
+    return crop_data
 
 
 def train_model(
     csv_path: str,
-    save_path: str = "models/yield_model.keras",
-    epochs: int = 100,
-    batch_size: int = 32,
+    model_dir: Optional[str] = None,
 ):
-    """Full TF training pipeline with early stopping."""
-    import tensorflow as tf
-    from sklearn.model_selection import train_test_split
+    """
+    Train Random Forest and XGBoost models for each crop type.
+    Perform automatic hyperparameter tuning using GridSearchCV.
+    """
+    if model_dir is None:
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        model_dir = os.path.join(current_dir, "..", "models")
 
-    x_data, y_data = load_and_prepare_dataset(csv_path)
-    x_train, x_val, y_train, y_val = train_test_split(
-        x_data, y_data, test_size=0.2, random_state=42
-    )
-
-    base_model = build_yield_model(x_data.shape[1])
-    single = tf.keras.Model(inputs=base_model.input, outputs=base_model.outputs[0])
-    single.compile(optimizer="adam", loss="mse", metrics=["mae"])
-
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    history = single.fit(
-        x_train,
-        y_train,
-        validation_data=(x_val, y_val),
-        epochs=epochs,
-        batch_size=batch_size,
-        callbacks=[
-            tf.keras.callbacks.EarlyStopping(patience=15, restore_best_weights=True),
-            tf.keras.callbacks.ReduceLROnPlateau(factor=0.5, patience=7),
-            tf.keras.callbacks.ModelCheckpoint(save_path, save_best_only=True),
-        ],
-        verbose=1,
-    )
-    best_mae = min(history.history["val_mae"])
-    print("Training complete - Best val MAE: %.3f t/ha" % best_mae)
-    return history
+    os.makedirs(model_dir, exist_ok=True)
+    crop_datasets = load_and_prepare_dataset(csv_path)
+    
+    metrics_summary = {}
+    
+    for crop, (x_data, y_data) in crop_datasets.items():
+        logger.info("----- Training Models for Crop: %s -----", crop)
+        rf_save_path = os.path.join(model_dir, f"rf_{crop}.pkl")
+        xgb_save_path = os.path.join(model_dir, f"xgb_{crop}.json")
+        
+        x_train, x_val, y_train, y_val = train_test_split(
+            x_data, y_data, test_size=0.2, random_state=42
+        )
+        
+        cv_folds = min(3, len(x_train))
+        
+        # 1. Random Forest tuning
+        if cv_folds >= 2:
+            rf_base = RandomForestRegressor(random_state=42)
+            rf_grid = {
+                "n_estimators": [50, 100],
+                "max_depth": [6, 10, None],
+                "min_samples_split": [2, 5],
+            }
+            rf_search = GridSearchCV(
+                estimator=rf_base,
+                param_grid=rf_grid,
+                cv=cv_folds,
+                scoring="neg_mean_absolute_error",
+                n_jobs=-1,
+            )
+            rf_search.fit(x_train, y_train)
+            rf_best = rf_search.best_estimator_
+            logger.info("[%s] Tuned RF Best Params: %s", crop, rf_search.best_params_)
+        else:
+            rf_best = RandomForestRegressor(n_estimators=100, random_state=42)
+            rf_best.fit(x_train, y_train)
+            
+        rf_val_preds = rf_best.predict(x_val)
+        rf_mae = mean_absolute_error(y_val, rf_val_preds)
+        rf_rmse = np.sqrt(mean_squared_error(y_val, rf_val_preds))
+        logger.info("[%s] RF - Val MAE: %.3f, Val RMSE: %.3f", crop, rf_mae, rf_rmse)
+        
+        joblib.dump(rf_best, rf_save_path)
+        
+        # 2. XGBoost tuning
+        xgb_mae, xgb_rmse = None, None
+        if xgb is not None:
+            if cv_folds >= 2:
+                xgb_base = xgb.XGBRegressor(random_state=42)
+                xgb_grid = {
+                    "n_estimators": [50, 100],
+                    "max_depth": [4, 6],
+                    "learning_rate": [0.05, 0.1, 0.2],
+                }
+                xgb_search = GridSearchCV(
+                    estimator=xgb_base,
+                    param_grid=xgb_grid,
+                    cv=cv_folds,
+                    scoring="neg_mean_absolute_error",
+                    n_jobs=-1,
+                )
+                xgb_search.fit(x_train, y_train)
+                xgb_best = xgb_search.best_estimator_
+                logger.info("[%s] Tuned XGBoost Best Params: %s", crop, xgb_search.best_params_)
+            else:
+                xgb_best = xgb.XGBRegressor(n_estimators=100, learning_rate=0.1, random_state=42)
+                xgb_best.fit(x_train, y_train)
+                
+            xgb_val_preds = xgb_best.predict(x_val)
+            xgb_mae = mean_absolute_error(y_val, xgb_val_preds)
+            xgb_rmse = np.sqrt(mean_squared_error(y_val, xgb_val_preds))
+            logger.info("[%s] XGBoost - Val MAE: %.3f, Val RMSE: %.3f", crop, xgb_mae, xgb_rmse)
+            
+            xgb_best.save_model(xgb_save_path)
+            
+        metrics_summary[crop] = {
+            "rf_mae": rf_mae,
+            "rf_rmse": rf_rmse,
+            "xgb_mae": xgb_mae,
+            "xgb_rmse": xgb_rmse,
+        }
+        
+    return metrics_summary

@@ -5,7 +5,9 @@ OpenCV Real-Time Crop Disease Detection
 
 import base64
 import logging
+import os
 import time
+import urllib.request
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -13,6 +15,54 @@ import cv2
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Deep Learning ONNX Model Config & Download Helper
+# ---------------------------------------------------------------------------
+
+DEFAULT_MODEL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+DEFAULT_MODEL_PATH = os.path.join(DEFAULT_MODEL_DIR, "crop_leaf_diseases_vit.onnx")
+MODEL_DOWNLOAD_URL = "https://huggingface.co/wambugu71/crop_leaf_diseases_vit_onnx/resolve/main/crop_leaf_diseases_vit.onnx"
+
+def ensure_model_exists():
+    """Downloads the ONNX model if not already present."""
+    if not os.path.exists(DEFAULT_MODEL_PATH):
+        logger.info("ONNX model not found. Downloading from %s...", MODEL_DOWNLOAD_URL)
+        os.makedirs(DEFAULT_MODEL_DIR, exist_ok=True)
+        temp_path = DEFAULT_MODEL_PATH + ".tmp"
+        try:
+            # Set User-agent to prevent download blocks
+            opener = urllib.request.build_opener()
+            opener.addheaders = [('User-agent', 'Mozilla/5.0')]
+            urllib.request.install_opener(opener)
+            
+            urllib.request.urlretrieve(MODEL_DOWNLOAD_URL, temp_path)
+            os.rename(temp_path, DEFAULT_MODEL_PATH)
+            logger.info("Successfully downloaded and saved model to %s", DEFAULT_MODEL_PATH)
+        except Exception as e:
+            logger.error("Failed to download ONNX model: %s", e)
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except Exception:
+                    pass
+            raise e
+
+VIT_CLASSES = {
+    0: {"name": "Common Rust", "crop": "Corn", "sig_key": "Rust"},
+    1: {"name": "Gray Leaf Spot", "crop": "Corn", "sig_key": "Bacterial Leaf Spot"},
+    2: {"name": "Healthy", "crop": "Corn", "sig_key": None},
+    3: {"name": "Invalid", "crop": "Unknown", "sig_key": None},
+    4: {"name": "Early Blight", "crop": "Potato", "sig_key": "Leaf Blight"},
+    5: {"name": "Healthy", "crop": "Potato", "sig_key": None},
+    6: {"name": "Late Blight", "crop": "Potato", "sig_key": "Leaf Blight"},
+    7: {"name": "Brown Spot", "crop": "Rice", "sig_key": "Bacterial Leaf Spot"},
+    8: {"name": "Healthy", "crop": "Rice", "sig_key": None},
+    9: {"name": "Leaf Blast", "crop": "Rice", "sig_key": "Leaf Blight"},
+    10: {"name": "Brown Rust", "crop": "Wheat", "sig_key": "Rust"},
+    11: {"name": "Healthy", "crop": "Wheat", "sig_key": None},
+    12: {"name": "Yellow Rust", "crop": "Wheat", "sig_key": "Rust"}
+}
 
 
 # ---------------------------------------------------------------------------
@@ -135,12 +185,18 @@ class CropDiseaseDetector:
 
     def __init__(self, model_path: Optional[str] = None):
         self.deep_model = None
-        if model_path:
-            try:
-                self.deep_model = cv2.dnn.readNet(model_path)
-                logger.info("DNN model loaded: %s", model_path)
-            except Exception as e:
-                logger.warning("DNN load failed (%s) - using rule-based detector", e)
+        target_path = model_path if model_path is not None else DEFAULT_MODEL_PATH
+        try:
+            if not os.path.exists(target_path) and target_path == DEFAULT_MODEL_PATH:
+                ensure_model_exists()
+            
+            if os.path.exists(target_path):
+                self.deep_model = cv2.dnn.readNet(target_path)
+                logger.info("DNN model loaded successfully: %s", target_path)
+            else:
+                logger.warning("DNN model file does not exist: %s. Using rule-based fallback.", target_path)
+        except Exception as e:
+            logger.warning("DNN load failed (%s) - using rule-based detector", e)
 
     # ------------------------------------------------------------------
     # Public API
@@ -172,20 +228,126 @@ class CropDiseaseDetector:
         resized = cv2.resize(img, TARGET_SIZE)
         denoised = cv2.fastNlMeansDenoisingColored(resized, None, 10, 10, 7, 21)
         enhanced = self._clahe(denoised)
+        # 1. Green Leaf Contour & Coverage Check
+        hsv = cv2.cvtColor(enhanced, cv2.COLOR_BGR2HSV)
+        green_mask = cv2.inRange(hsv, np.array([25, 30, 30]), np.array([95, 255, 255]))
+        contours, _ = cv2.findContours(green_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        largest_area = 0
+        if contours:
+            largest_area = cv2.contourArea(max(contours, key=cv2.contourArea))
+
+        if largest_area < 15000:
+            raise ValueError(
+                "No green crop leaf detected. Please ensure you upload a clear, "
+                "close-up photo of a crop leaf with a relatively clean background."
+            )
+
         leaf_mask = self._segment_leaf(enhanced)
-        diseases = self._detect_diseases(enhanced, leaf_mask)
+        leaf_px = int(np.sum(leaf_mask > 0))
+        total_px = leaf_mask.shape[0] * leaf_mask.shape[1]
+        leaf_coverage_pct = round(leaf_px / total_px * 100, 1)
+
+        diseases = []
+        if self.deep_model is not None:
+            try:
+                # Preprocess for ViT-tiny-patch16-224 (224x224, BGR to RGB, scale/shift to [-1, 1])
+                # (image - 127.5) * (1 / 127.5) maps range [0, 255] to [-1, 1]
+                blob = cv2.dnn.blobFromImage(
+                    resized,
+                    scalefactor=1.0 / 127.5,
+                    size=(224, 224),
+                    mean=(127.5, 127.5, 127.5),
+                    swapRB=True,
+                    crop=False
+                )
+                self.deep_model.setInput(blob)
+                output = self.deep_model.forward()
+
+                # Softmax
+                exp_logits = np.exp(output - np.max(output))
+                probs = exp_logits / np.sum(exp_logits)
+                class_idx = int(np.argmax(probs))
+                confidence = float(probs[0, class_idx])
+
+                # 2. Classification Validation (reject invalid class or low confidence predictions)
+                if class_idx == 3 or confidence < 0.45:
+                    raise ValueError(
+                        "The uploaded image does not appear to be a supported crop leaf. "
+                        "Please upload a clear, close-up photo of a Rice, Wheat, Corn, or Potato leaf."
+                    )
+
+                pred_info = VIT_CLASSES.get(class_idx, {"name": "Healthy", "crop": "Unknown", "sig_key": None})
+
+                if pred_info["sig_key"] is not None:
+                    sig_key = pred_info["sig_key"]
+                    sig = DISEASE_SIGNATURES[sig_key]
+
+                    # Localize via color segmentation
+                    hsv = cv2.cvtColor(enhanced, cv2.COLOR_BGR2HSV)
+                    color_mask = cv2.inRange(hsv, sig["hsv_lower"], sig["hsv_upper"])
+                    disease_mask = cv2.bitwise_and(color_mask, color_mask, mask=leaf_mask)
+                    
+                    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+                    disease_mask = cv2.morphologyEx(disease_mask, cv2.MORPH_OPEN, kernel)
+
+                    leaf_px = max(1, int(np.sum(leaf_mask > 0)))
+                    affected_px = int(np.sum(disease_mask > 0))
+                    affected_pct = affected_px / leaf_px * 100
+
+                    contours, _ = cv2.findContours(disease_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    bboxes = []
+                    for cnt in contours:
+                        if cv2.contourArea(cnt) < 150:
+                            continue
+                        x, y, w, h = cv2.boundingRect(cnt)
+                        bboxes.append(BoundingBox(x=x, y=y, width=w, height=h, confidence=confidence))
+
+                    # If classification says diseased but color segmentation found no spots,
+                    # provide a fallback bbox around the largest leaf contour
+                    if not bboxes:
+                        leaf_contours, _ = cv2.findContours(leaf_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                        if leaf_contours:
+                            largest_cnt = max(leaf_contours, key=cv2.contourArea)
+                            x, y, w, h = cv2.boundingRect(largest_cnt)
+                            bboxes.append(BoundingBox(x=x, y=y, width=w, height=h, confidence=confidence))
+                        else:
+                            bboxes.append(BoundingBox(x=160, y=120, width=320, height=240, confidence=confidence))
+                        affected_pct = 10.0
+
+                    sev = "mild"
+                    if affected_pct > SEVERITY_THRESHOLDS["severe"]:
+                        sev = "severe"
+                    elif affected_pct > SEVERITY_THRESHOLDS["moderate"]:
+                        sev = "moderate"
+
+                    diseases.append(
+                        DetectedDisease(
+                            name=f"{pred_info['crop']} {pred_info['name']}",
+                            confidence=round(confidence, 3),
+                            severity=sev,
+                            bounding_boxes=bboxes[:10],
+                            affected_area_percent=round(affected_pct, 2),
+                            color=sig["color"],
+                            treatment=sig["treatment"]
+                        )
+                    )
+            except ValueError as val_err:
+                raise val_err
+            except Exception as dnn_err:
+                logger.error("Inference or localization failed: %s. Falling back to rule-based.", dnn_err)
+                diseases = self._detect_diseases(enhanced, leaf_mask)
+        else:
+            diseases = self._detect_diseases(enhanced, leaf_mask)
 
         annotated = self._annotate(resized.copy(), diseases, leaf_mask)
         _, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 85])
         img_b64 = base64.b64encode(buf).decode()
 
-        leaf_px = int(np.sum(leaf_mask > 0))
-        total_px = leaf_mask.shape[0] * leaf_mask.shape[1]
         contours, _ = cv2.findContours(leaf_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         metadata = {
             "image_size": list(TARGET_SIZE),
-            "leaf_coverage_pct": round(leaf_px / total_px * 100, 1),
+            "leaf_coverage_pct": leaf_coverage_pct,
             "contour_count": len(contours),
             "mean_green": round(float(np.mean(enhanced[:, :, 1])), 2),
             "mean_brightness": round(
@@ -196,6 +358,8 @@ class CropDiseaseDetector:
 
         total_affected = sum(d.affected_area_percent for d in diseases)
         severity = self._overall_severity(total_affected)
+        if diseases and severity == "none":
+            severity = "mild"
         ms = round((time.time() - t0) * 1000, 1)
 
         logger.info(
